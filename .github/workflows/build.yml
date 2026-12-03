@@ -1,112 +1,127 @@
-
 name: Build Liftbook APK
 
 on:
   push:
     branches:
       - main
-
+    paths:
+      - 'liftbook-updated.zip'
   workflow_dispatch:
 
 permissions:
   contents: write
 
+concurrency:
+  group: liftbook-apk-build
+  cancel-in-progress: true
+
 jobs:
   build:
-    name: Build Android APK
+    name: Convert PWA and build APK
     runs-on: ubuntu-latest
 
     steps:
-      # 1. Download repository
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      # 2. Extract the uploaded ZIP
-      - name: Unpack project ZIP
+      - name: Check for uploaded ZIP
+        id: zip
         shell: bash
         run: |
-          ZIP_FILE="liftbook-updated.zip"
-
-          if [ ! -f "$ZIP_FILE" ]; then
-            echo "ERROR: $ZIP_FILE not found in repository root."
-            echo "Please upload your project ZIP using this exact filename."
-            exit 1
+          if [ -f "liftbook-updated.zip" ]; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+            echo "Found liftbook-updated.zip"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+            echo "No liftbook-updated.zip found; skipping APK build."
           fi
 
-          rm -rf project
-          mkdir -p project
+      - name: Set up Node.js
+        if: steps.zip.outputs.exists == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
 
-          echo "Extracting $ZIP_FILE..."
-          unzip -q -o "$ZIP_FILE" -d project
-
-          SETTINGS_FILE=$(find "$GITHUB_WORKSPACE/project" \
-            -maxdepth 4 -type f \
-            \( -name "settings.gradle" -o -name "settings.gradle.kts" \) \
-            -print -quit)
-
-          if [ -z "$SETTINGS_FILE" ]; then
-            echo "ERROR: Gradle settings file not found."
-            echo "Check the ZIP folder structure."
-            exit 1
-          fi
-
-          PROJECT_DIR=$(dirname "$SETTINGS_FILE")
-
-          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
-          echo "Project found at: $PROJECT_DIR"
-
-      # 3. Install Java 17
-      - name: Setup Java
+      - name: Set up Java 17
+        if: steps.zip.outputs.exists == 'true'
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
 
-      # 4. Setup Gradle
-      - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: '8.7'
-
-      # 5. Build APK
-      - name: Build Release APK
-        working-directory: project
-        run: |
-          cd "$PROJECT_DIR"
-          gradle assembleRelease --no-daemon
-
-      # 6. Rename APK
-      - name: Prepare APK
+      - name: Extract Liftbook web app
+        if: steps.zip.outputs.exists == 'true'
         shell: bash
-        env:
-          APK_NAME: Liftbook-${{ github.run_number }}.apk
         run: |
-          APK_DIR="$PROJECT_DIR/app/build/outputs/apk/release"
+          rm -rf extracted www
+          mkdir -p extracted www
+          unzip -q -o liftbook-updated.zip -d extracted
 
-          APK_PATH=$(find "$APK_DIR" -maxdepth 1 \
-            -type f -name "*.apk" -print -quit)
-
-          if [ -z "$APK_PATH" ]; then
-            echo "ERROR: APK was not generated."
+          if [ ! -f "extracted/index.html" ]; then
+            echo "ERROR: index.html was not found at the ZIP root."
+            echo "The ZIP should contain index.html, sw.js, manifest.webmanifest and the app icons directly at its root."
+            echo "Current ZIP contents:"
+            find extracted -maxdepth 3 -type f | sort | head -100
             exit 1
           fi
 
-          cp "$APK_PATH" "$APK_NAME"
-          echo "APK created: $APK_NAME"
+          cp -a extracted/. www/
+          echo "Liftbook web files copied into www/."
 
-      # 7. Upload APK artifact
-      - name: Upload APK
+      - name: Install Capacitor
+        if: steps.zip.outputs.exists == 'true'
+        run: |
+          npm init -y
+          npm install --save-exact @capacitor/core@6.2.0 @capacitor/android@6.2.0
+          npm install --save-dev --save-exact @capacitor/cli@6.2.0
+
+      - name: Configure Capacitor
+        if: steps.zip.outputs.exists == 'true'
+        run: |
+          cat > capacitor.config.json <<'JSON'
+          {
+            "appId": "com.sathishart7760.liftbook",
+            "appName": "Liftbook",
+            "webDir": "www",
+            "bundledWebRuntime": false
+          }
+          JSON
+
+      - name: Generate Android project
+        if: steps.zip.outputs.exists == 'true'
+        run: |
+          npx cap add android
+          npx cap sync android
+
+      - name: Build installable debug APK
+        if: steps.zip.outputs.exists == 'true'
+        working-directory: android
+        run: ./gradlew assembleDebug --no-daemon
+
+      - name: Prepare APK
+        if: steps.zip.outputs.exists == 'true'
+        run: |
+          APK="android/app/build/outputs/apk/debug/app-debug.apk"
+          if [ ! -f "$APK" ]; then
+            echo "ERROR: APK was not generated at $APK"
+            exit 1
+          fi
+          cp "$APK" "Liftbook-${GITHUB_RUN_NUMBER}.apk"
+
+      - name: Upload APK artifact
+        if: steps.zip.outputs.exists == 'true'
         uses: actions/upload-artifact@v4
         with:
-          name: Liftbook-APK
-          path: Liftbook-*.apk
+          name: Liftbook-APK-${{ github.run_number }}
+          path: Liftbook-${{ github.run_number }}.apk
           retention-days: 30
 
-      # 8. Publish APK in GitHub Releases
-      - name: Publish APK Release
+      - name: Publish APK in GitHub Releases
+        if: steps.zip.outputs.exists == 'true'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: build-${{ github.run_number }}
           name: Liftbook Build ${{ github.run_number }}
-          files: Liftbook-*.apk
+          files: Liftbook-${{ github.run_number }}.apk
           make_latest: true
+          
