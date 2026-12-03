@@ -1,8 +1,11 @@
+
 name: Build Liftbook APK
 
 on:
   push:
-    branches: [ main ]
+    branches:
+      - main
+
   workflow_dispatch:
 
 permissions:
@@ -10,41 +13,100 @@ permissions:
 
 jobs:
   build:
+    name: Build Android APK
     runs-on: ubuntu-latest
+
     steps:
-      - uses: actions/checkout@v4
+      # 1. Download repository
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
-      - name: Unpack project zip
+      # 2. Extract the uploaded ZIP
+      - name: Unpack project ZIP
+        shell: bash
         run: |
-          ZIP=$(ls *.zip | head -n 1)
-          echo "Using $ZIP"
-          unzip -o "$ZIP" -d project
+          ZIP_FILE="liftbook-updated.zip"
 
-      - uses: actions/setup-java@v4
+          if [ ! -f "$ZIP_FILE" ]; then
+            echo "ERROR: $ZIP_FILE not found in repository root."
+            echo "Please upload your project ZIP using this exact filename."
+            exit 1
+          fi
+
+          rm -rf project
+          mkdir -p project
+
+          echo "Extracting $ZIP_FILE..."
+          unzip -q -o "$ZIP_FILE" -d project
+
+          SETTINGS_FILE=$(find "$GITHUB_WORKSPACE/project" \
+            -maxdepth 4 -type f \
+            \( -name "settings.gradle" -o -name "settings.gradle.kts" \) \
+            -print -quit)
+
+          if [ -z "$SETTINGS_FILE" ]; then
+            echo "ERROR: Gradle settings file not found."
+            echo "Check the ZIP folder structure."
+            exit 1
+          fi
+
+          PROJECT_DIR=$(dirname "$SETTINGS_FILE")
+
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+          echo "Project found at: $PROJECT_DIR"
+
+      # 3. Install Java 17
+      - name: Setup Java
+        uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
 
-      - uses: gradle/actions/setup-gradle@v4
+      # 4. Setup Gradle
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.7'
 
-      - name: Build APK
+      # 5. Build APK
+      - name: Build Release APK
         working-directory: project
-        run: gradle assembleRelease --no-daemon
+        run: |
+          cd "$PROJECT_DIR"
+          gradle assembleRelease --no-daemon
 
-      - name: Name the APK
-        run: cp project/app/build/outputs/apk/release/app-release.apk "Liftbook-${{ github.run_number }}.apk"
+      # 6. Rename APK
+      - name: Prepare APK
+        shell: bash
+        env:
+          APK_NAME: Liftbook-${{ github.run_number }}.apk
+        run: |
+          APK_DIR="$PROJECT_DIR/app/build/outputs/apk/release"
 
-      - uses: actions/upload-artifact@v4
+          APK_PATH=$(find "$APK_DIR" -maxdepth 1 \
+            -type f -name "*.apk" -print -quit)
+
+          if [ -z "$APK_PATH" ]; then
+            echo "ERROR: APK was not generated."
+            exit 1
+          fi
+
+          cp "$APK_PATH" "$APK_NAME"
+          echo "APK created: $APK_NAME"
+
+      # 7. Upload APK artifact
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
         with:
           name: Liftbook-APK
           path: Liftbook-*.apk
+          retention-days: 30
 
-      - name: Publish to Releases (direct APK download)
+      # 8. Publish APK in GitHub Releases
+      - name: Publish APK Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: build-${{ github.run_number }}
-          name: Liftbook build ${{ github.run_number }}
+          name: Liftbook Build ${{ github.run_number }}
           files: Liftbook-*.apk
-          
+          make_latest: true
